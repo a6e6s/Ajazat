@@ -1,0 +1,102 @@
+name: deploy
+
+# Deploy to the production VPS over SSH.
+#
+# Automatic runs happen only after the "tests" workflow succeeds on main
+# (workflow_run), so a red CI never reaches the server. workflow_dispatch
+# allows a manual deploy (e.g. the first run, or a re-deploy).
+#
+# Required repository secrets (Settings > Secrets and variables > Actions):
+#   DEPLOY_HOST     VPS hostname or IP
+#   DEPLOY_USER     SSH user on the VPS
+#   DEPLOY_SSH_KEY  private key of a dedicated deploy keypair
+#   DEPLOY_PATH     absolute path of the project on the VPS
+# Optional:
+#   DEPLOY_PORT     SSH port (defaults to 22)
+
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deploys at the same time; queue instead of cancelling,
+# so a deploy is never interrupted halfway through a migration.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to VPS
+    runs-on: ubuntu-latest
+    environment: production
+    # For workflow_run, only deploy when CI passed. Manual runs always deploy.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion == 'success'
+      )
+
+    steps:
+      - name: Deploy over SSH
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+        run: |
+          set -euo pipefail
+
+          : "${DEPLOY_HOST:?DEPLOY_HOST secret is not set}"
+          : "${DEPLOY_USER:?DEPLOY_USER secret is not set}"
+          : "${DEPLOY_SSH_KEY:?DEPLOY_SSH_KEY secret is not set}"
+          : "${DEPLOY_PATH:?DEPLOY_PATH secret is not set}"
+          DEPLOY_PORT="${DEPLOY_PORT:-22}"
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          # Pass the path as a safely quoted argument to the remote shell.
+          printf -v remote_path '%q' "$DEPLOY_PATH"
+
+          ssh -i ~/.ssh/deploy_key \
+            -p "$DEPLOY_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=30 \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "bash -s -- $remote_path" <<'REMOTE'
+          set -euo pipefail
+          cd "$1"
+
+          # Leave maintenance mode no matter how the deploy ends.
+          trap 'php artisan up || true' EXIT
+          php artisan down --retry=60 || true
+
+          # Deterministic update: the server checkout always matches
+          # origin/main. Untracked files (.env, storage/) are untouched,
+          # but never edit tracked files directly on the server.
+          git fetch origin main
+          git reset --hard origin/main
+
+          composer install --no-dev --optimize-autoloader --no-interaction
+          npm ci
+          npm run build
+
+          php artisan migrate --force
+          php artisan optimize:clear
+          php artisan config:cache
+          php artisan route:cache
+          php artisan view:cache
+          php artisan queue:restart
+
+          echo "Deployed $(git rev-parse --short HEAD)"
+          REMOTE
