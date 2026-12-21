@@ -12,6 +12,7 @@ use Filament\Pages\Dashboard;
 use Filament\Panel;
 use Filament\PanelProvider;
 use Filament\Support\Colors\Color;
+use Filament\Support\Enums\Width;
 use Filament\View\PanelsRenderHook;
 use Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse;
 use Illuminate\Cookie\Middleware\EncryptCookies;
@@ -32,6 +33,7 @@ class AdminPanelProvider extends PanelProvider
             ->brandName('إجـــازات | Ajazat')
             ->brandLogo(fn () => view('filament.sidebar-logo'))
             ->brandLogoHeight('2.75rem')
+            ->maxContentWidth(Width::Full)
             ->favicon(asset('images/logo-icon.svg'))
             ->colors([
                 'primary' => Color::Indigo,
